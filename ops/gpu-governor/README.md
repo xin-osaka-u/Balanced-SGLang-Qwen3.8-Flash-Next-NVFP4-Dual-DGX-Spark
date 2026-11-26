@@ -19,8 +19,12 @@ and `GOV_ACTIVE_CLOCKS=300,2200`. Deploy in dry-run mode first (the env files sh
   A latched GB10 (spark2 on 2026-10-06: 611 MHz, 5.5 W) trips this. The first version checked power
   (`GOV_POWER_OK_W=30`) and false-alarmed on normal decode, which draws only about 14 W; the power
   check is now off by default (`0`).
-- Logs every 10 s and on every transition to `/var/log/gpu-governor/samples.csv` (rotated, 20 MB x 5):
-  mode, clock, power, temp, util, pstate, event reasons, idle seconds, alarm.
+- Logs to `/var/log/gpu-governor/samples.csv` (rotated, 20 MB x 5): mode, clock, power, temp, util,
+  pstate, event reasons, idle seconds, alarm. Since 2026-10-26 a row is written only when something
+  changed (mode, alarm, pstate, event reasons, or clock/power/util/temp beyond a threshold), plus a
+  heartbeat row every `GOV_CSV_HEARTBEAT_S` (300 s). An idle day is about 290 rows instead of about 8,000.
+  Every append rewrote a 4 KiB page, so the old every-10-s log cost about 10 MB/day of SSD writes per node.
+  `GOV_CSV_HEARTBEAT_S=0` restores the old behaviour.
 - `GOV_DRY_RUN=1` observes and logs decisions without touching clocks (the env files ship with it on).
 
 ## Files
@@ -33,6 +37,7 @@ and `GOV_ACTIVE_CLOCKS=300,2200`. Deploy in dry-run mode first (the env files sh
 | `step0_idle_cap_test.sh` | step 0: idle power/temp uncapped vs capped, one node, needs sudo |
 | `cap_bench.sh` | throughput/TTFT/temp under active caps on both nodes, uses `run_window.sh` |
 | `test_governor.py` | offline state-machine test (`python3 test_governor.py` -> `ALL OK`) |
+| `test_csv_rows.py` | offline test of the change-driven CSV (`python3 test_csv_rows.py` -> `OK`) |
 | `dry/` | 2026-10-08 dry-run logs from both nodes |
 
 ## HTTP (bind to the 192.168.200.x link only)

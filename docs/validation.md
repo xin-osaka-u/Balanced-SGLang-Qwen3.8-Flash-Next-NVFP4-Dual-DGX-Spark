@@ -2,6 +2,10 @@
 
 Run these after every change: engine upgrade, patch, flag, firmware or OTA update. A change that fails a gate does not ship, however much faster it is.
 
+## Gate 0: boot sanity (automatic after every start, ~10 s)
+
+`scripts/post_boot.sh` runs [tools/bench/boot_sanity.py](../tools/bench/boot_sanity.py) once the server is healthy: three questions with known answers (arithmetic, verbatim repeat, a two-field JSON), with thinking off and T=0. A failure writes `$LOG_DIR/BOOT_SANITY_FAILED`. It exists because a server can boot cleanly, report healthy and still produce garbage; ours did once (see [operations.md](operations.md)).
+
 ## Gate 1: CN/JP lossless suite (always, ~3 min)
 
 ```bash
@@ -36,8 +40,9 @@ tools/bench/run_window.sh <tag>      # waits for health, warms up, runs det_benc
 
 - `det_bench.py` reports tok/s, TTFT, and whether the 3 repeats were identical.
 - Compare against your own previous window on the same boxes. A 3-run mean on the JSON prompt is stable to about ±3%; prose varies more.
-- Also check the acceptance length in the server log (`accept len`). With adaptive depth: 5–8 on the JSON prompt, about 2.2 on prose. With fixed 3/1/4: about 4.0 and 2.2–3.5.
-- With adaptive depth, the first JSON run after a quiet period is slower (80–87 tok/s against 112). Look at runs 2 and 3.
+- Also check the acceptance length in the server log (`accept len`). With adaptive depth: 5–8 on the JSON prompt (about 7 at the deepest setting), about 2.2 on prose. With fixed 3/1/4: about 4.0 and 2.2–3.5.
+- With adaptive depth, the first JSON run after a quiet period is slower (96–114 tok/s against 113–119 in production). Look at runs 2 and 3.
+- If the change touches loading or PLE handling, also run [tools/bench/prefill_probe.py](../tools/bench/prefill_probe.py) on two or three long texts you have never sent before. Cold and warm should be within about 10%, with no disk reads.
 
 ## Gate 3: GSM8K with the author's protocol (after engine/kernel changes, ~100 min)
 
@@ -51,6 +56,8 @@ Pass when:
 - the truncation rate and mean tokens per question have not grown.
 
 A change that makes the model "think longer" is a regression even if the score holds. GSM8K is saturated, so treat it as a tripwire, not a ranking.
+
+Keep the temperature fixed between runs. At 1.0 the run took 21% longer than at 0.6 with the same accuracy ([decisions.md](decisions.md#default-temperature-06)). If you change the server's default temperature, the protocol's explicit T=0.6 still applies, so results stay comparable.
 
 Run all 1319 questions. We tried the first 300 as a shortcut: two runs of the same configuration scored 96.67% and 97.67%, which is wider than the effect we were looking for.
 

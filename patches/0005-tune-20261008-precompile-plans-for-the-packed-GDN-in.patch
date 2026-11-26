@@ -1,7 +1,7 @@
 From a19cc5457a4faa4a8a0960149a24dfb0d67d0235 Mon Sep 17 00:00:00 2001
 From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
 Date: Thu, 8 Oct 2026 01:41:25 +0900
-Subject: [PATCH 5/8] tune-20261008: precompile plans for the packed GDN
+Subject: [PATCH 05/16] tune-20261008: precompile plans for the packed GDN
  in_proj buffer before graph capture
 
 ---

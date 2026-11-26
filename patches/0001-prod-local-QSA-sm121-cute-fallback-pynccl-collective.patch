@@ -1,8 +1,8 @@
 From 004525b1e4d27be1cef999fbb86af971e1293bd9 Mon Sep 17 00:00:00 2001
 From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
 Date: Thu, 8 Oct 2026 00:15:36 +0900
-Subject: [PATCH 1/8] prod-local: QSA sm121 cute fallback + pynccl collectives
- (pre-existing local patches)
+Subject: [PATCH 01/16] prod-local: QSA sm121 cute fallback + pynccl
+ collectives (pre-existing local patches)
 
 ---
  .../sglang/kernels/ops/attention/__init__.py  | 29 ++++++++++++++---

@@ -1,8 +1,8 @@
 From 791519fabab6f7ee48c9625c13d7ebe97c76d0cc Mon Sep 17 00:00:00 2001
 From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
 Date: Fri, 9 Oct 2026 11:20:23 +0900
-Subject: [PATCH 9/9] QSA: multi-group pending index-K ring so NEXTN verify windows
- wider than the compress ratio fit
+Subject: [PATCH 09/16] QSA: multi-group pending index-K ring so NEXTN verify
+ windows wider than the compress ratio fit
 
 The per-request pending ring held one compression group (slot = req*ratio + pos%ratio).
 A speculative-paged forward scatters the whole verify window before compressing any
@@ -15,7 +15,7 @@ The ring now holds N = ceil((draft_tokens + ratio - 1) / ratio) groups per reque
 builders and the CUDA-graph Triton kernel alike. The verify guard allows
 draft_tokens <= ratio*N - (ratio-1). N is derived from the server's maximum draft
 tokens at pool construction; SGLANG_QSA_RING_GROUPS overrides it (1 = legacy layout).
-PD transfer items cover a whole request ring. Offline replay (tools/qsa_ring/ring_test_sim.py in the recipe repo)
+PD transfer items cover a whole request ring. Offline replay (tune_20261008/ring_test_sim.py)
 shows the legacy layout aliasing 81% of the keys closed inside 4-token windows and the
 new sizing aliasing none; the graph kernel matches the host builders for N=1,2,3,5.
 

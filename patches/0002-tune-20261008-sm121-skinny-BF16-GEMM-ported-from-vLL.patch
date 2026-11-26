@@ -1,8 +1,8 @@
 From 68b6514f6fa2d3ff14121376632505af44be4702 Mon Sep 17 00:00:00 2001
 From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
 Date: Thu, 8 Oct 2026 00:27:05 +0900
-Subject: [PATCH 2/8] tune-20261008: sm121 skinny BF16 GEMM (ported from vLLM)
- for decode projections + lm_head; TP-aware hot-token draft head slicing
+Subject: [PATCH 02/16] tune-20261008: sm121 skinny BF16 GEMM (ported from
+ vLLM) for decode projections + lm_head; TP-aware hot-token draft head slicing
 
 ---
  .../kernels/ops/gemm/_sm121_skinny_kernel.py  | 254 ++++++++++++

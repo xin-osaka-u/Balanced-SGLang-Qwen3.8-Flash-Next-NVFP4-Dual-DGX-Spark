@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the PLE residency guard 15 min after boot, then every 30 min
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=30min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,125 @@
+From abbdb997021e4107d9248f1544ff397945c91df6 Mon Sep 17 00:00:00 2001
+From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 20:16:05 +0900
+Subject: [PATCH 11/16] PLE reuse: only skip checkpoint files made of n-gram
+ shard tensors alone
+
+model-plefp8-00009.safetensors also holds ngram_embedding.weight_scale; leaving
+it out of the weight iterator kept the scale at its init value and produced
+garbage output. Files with any non-shard tensor are read as before (their shards
+go through the sampled per-shard check); the other nine are skipped.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ python/sglang/srt/models/qwen4_exp.py         | 17 +++++++++---
+ python/sglang/srt/models/qwen4_exp_mtp.py     |  3 ++-
+ .../sglang/srt/models/qwen4_exp_ple_reuse.py  | 26 +++++++++++++++++++
+ 3 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index ba5c6a8221..6cc78375fb 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1002,8 +1002,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         if self._ple_reused:
+             if self._ple_skip_checkpoint:
+                 logger.info(
+-                    "PLE table: reused %s, table digest verified, checkpoint n-gram shards not read, 0 written",
++                    "PLE table: reused %s, table digest verified; %d shards from files that also hold other tensors re-checked against the checkpoint, 0 written",
+                     self._ple_file_path,
++                    self._ple_stats["verified"],
+                 )
+             else:
+                 logger.info(
+@@ -2087,10 +2088,17 @@ def _ple_loader_file_overrides(model: nn.Module) -> Optional[list]:
+     for module in model.modules():
+         if not getattr(module, "_ple_skip_checkpoint", False):
+             continue
++        from sglang.srt.models import qwen4_exp_ple_reuse as _reuse
++
+         fp = getattr(module, "_ple_fingerprint", None) or {}
+         model_path = fp.get("model_path")
+-        skip = {entry[0] for entry in fp.get("ple_files", [])}
+-        if not model_path or not skip or not os.path.isdir(model_path):
++        if not model_path or not os.path.isdir(model_path):
++            return None
++        candidates = [entry[0] for entry in fp.get("ple_files", [])]
++        # Only files made of shard tensors alone; one of them also holds
++        # ngram_embedding.weight_scale and is read (its shards get re-checked).
++        skip = set(_reuse.shard_only_files(model_path, candidates))
++        if not skip:
+             return None
+         keep = sorted(
+             name
+@@ -2105,8 +2113,9 @@ def _ple_loader_file_overrides(model: nn.Module) -> Optional[list]:
+             if os.path.exists(os.path.join(model_path, name))
+         )
+         logger.info(
+-            "PLE table: weight loader skips %d n-gram shard files (%.1f GiB); %d files remain",
++            "PLE table: weight loader skips %d of %d n-gram shard files (%.1f GiB); %d files remain",
+             len(skip),
++            len(candidates),
+             skipped_bytes / 2**30,
+             len(keep),
+         )
+diff --git a/python/sglang/srt/models/qwen4_exp_mtp.py b/python/sglang/srt/models/qwen4_exp_mtp.py
+index 0e3aeae61b..debe9ce855 100644
+--- a/python/sglang/srt/models/qwen4_exp_mtp.py
++++ b/python/sglang/srt/models/qwen4_exp_mtp.py
+@@ -32,7 +32,8 @@ def _mtp_loader_file_overrides(config: PretrainedConfig) -> Optional[list]:
+         return None
+     from sglang.srt.models import qwen4_exp_ple_reuse as _reuse
+ 
+-    skip = {entry[0] for entry in _reuse._ple_checkpoint_files(model_path)}
++    candidates = [entry[0] for entry in _reuse._ple_checkpoint_files(model_path)]
++    skip = set(_reuse.shard_only_files(model_path, candidates))
+     if not skip:
+         return None
+     keep = sorted(
+diff --git a/python/sglang/srt/models/qwen4_exp_ple_reuse.py b/python/sglang/srt/models/qwen4_exp_ple_reuse.py
+index 4cccdd87fd..4933136dca 100644
+--- a/python/sglang/srt/models/qwen4_exp_ple_reuse.py
++++ b/python/sglang/srt/models/qwen4_exp_ple_reuse.py
+@@ -39,6 +39,7 @@ import json
+ import logging
+ import mmap
+ import os
++import re
+ import struct
+ import warnings
+ from typing import Any, Dict, List, Optional, Sequence, Tuple
+@@ -100,6 +101,31 @@ def _ple_checkpoint_files(model_path: str) -> List[List[Any]]:
+     return out
+ 
+ 
++_SHARD_KEY = re.compile(r"ngram_embedding\.shard_\d+\.weight$")
++
++
++def shard_only_files(model_path: str, names: Sequence[str]) -> List[str]:
++    """Those of ``names`` whose tensors are all ``ngram_embedding.shard_*.weight``.
++
++    Only such files can be left out of the weight iterator when the table is
++    reused; a file that also holds another tensor (Qwen3.8-Flash-Next keeps
++    ``ngram_embedding.weight_scale`` in the last n-gram file) must still be read.
++    """
++    out: List[str] = []
++    for n in names:
++        p = os.path.join(model_path, n)
++        try:
++            with open(p, "rb") as f:
++                hdr_len = struct.unpack("<Q", f.read(8))[0]
++                hdr = json.loads(f.read(hdr_len))
++        except Exception:  # noqa: BLE001
++            continue
++        keys = [k for k in hdr if k != "__metadata__"]
++        if keys and all(_SHARD_KEY.search(k) for k in keys):
++            out.append(n)
++    return out
++
++
+ def compute_fingerprint(
+     *,
+     model_path: Optional[str],
+-- 
+2.43.0
+

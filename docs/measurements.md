@@ -6,18 +6,51 @@ Every number here comes from our own two boxes, together with the conditions it 
 
 | Item | Value |
 |---|---|
-| Machines | 2× DGX Spark (GB10, sm_121, 128 GB unified memory each), DGX OS 7.2.3 |
-| Kernel / driver | 7.0.0-1019-nvidia, driver 580.178.04 |
+| Machines | 2× DGX Spark (GB10, sm_121, 128 GB unified memory each; `MemTotal` 129.17 GB with display memory on Auto), DGX OS 7 with OTA 26.09.3 and the October firmware since 2026-11-02 |
+| Kernel / driver | 7.0.0-1019-nvidia (1024 held back, see [decisions](decisions.md)), driver 580.178.04 |
 | Interconnect | ConnectX-7 direct link, RoCE v2 (two rails per port), NCCL 2.29.7 with 16 channels (default) |
 | Engine | SGLang `main@7be5e3473c` plus [patches](../patches) |
 | Python stack | torch 2.13.0+cu130, flashinfer 0.7.0.post1, nvidia-cutlass-dsl 4.8.0, quack-kernels 0.6.5 |
 | Model | Qwen3.8-Flash-Next NVFP4 (ModelOpt). Experts NVFP4, PLE table FP8, everything else BF16. MTP head BF16. |
-| Serving config | TP=2, BF16 KV, NEXTN with adaptive depth (since 2026-10-10; fixed 3/1/4 before), 65,536-id hot-token draft head, 4 seats, 200K context, 380,928 KV tokens |
+| Serving config | TP=2, BF16 KV, NEXTN with adaptive depth (since 2026-10-10; fixed 3/1/4 before), 65,536-id hot-token draft head (code corpus added 2026-11-12), 4 seats, 200K context, 380,928 KV tokens, PLE table resident (since 2026-10-15), default temperature 0.6 (since 2026-11-14) |
 | GPU clocks | Since 2026-10-09: capped at 2200 MHz while serving and 1000 MHz when idle ([governor](../ops/gpu-governor)). Sections below say which state they were measured in. |
 
 ## Speed: single stream, thinking off, T=0
 
-**Current production** (adaptive depth, 2200 MHz cap; two boots on 2026-10-10):
+**Current production** (2026-11-08 to 11-14, several boots; 2200 MHz cap; `tools/bench/det_bench.py`, 3 runs per prompt):
+
+| | tok/s |
+|---|---|
+| Short JSON | **113–119** warmed up (the first request after a quiet period: 96–114) |
+| CN prose | 43.4–45.7 |
+| JP prose | 42.7 |
+| Python / TypeScript (code-generation prompts) | 63.3 / 62.7 |
+| English Markdown / English JSON | 51.8 / 86.1 |
+| TTFT, short prompts | 117–163 ms |
+| CN/JP gate | 36/36 at every step |
+
+What moved these numbers since 2026-10-10: the resident PLE table (2026-10-15, about +10% on prose), the code corpus in the draft vocabulary (2026-11-12, +20% on code), and run-to-run spread. Real traffic over 4.5 days (1,761 single-stream stretches in the server log, mixed tasks, thinking on and off): median 46 tok/s, median acceptance length 2.43.
+
+English, measured on 2026-10-28 before the code corpus, with a hash-table explanation prompt and max_tokens 400:
+
+| Thinking | Temperature | tok/s (3 runs) | Acceptance length |
+|---|---|---|---|
+| on | 0.7 | 37.0 / 50.4 / 47.0 | 2.26 |
+| off | 0.7 | 54.6 / 49.8 / 51.6 | 2.61 |
+| off | 0 | 55.6 / 56.3 / 62.3 | 2.85 |
+
+All four rows (with a Chinese essay as the fourth) took 49–51 ms per verify cycle. Speed differences between tasks come almost entirely from acceptance length.
+
+**Where a decode step goes** (2026-11-12 GPU trace of production, single stream, rank 0):
+- A step takes about 37 ms plus 4.7 ms per draft step (regression over the server log). With 1, 2 and 4 concurrent requests a step takes about 51, 62 and 81 ms.
+- About 2,000 kernels per step; the GPU is busy 96% of the time, so launch overhead is not the bottleneck.
+- Per 50 ms step: skinny BF16 GEMMs 19.8 ms, MoE grouped GEMM 9.8 ms, hyper-connection mix 7.1 ms, NCCL all-reduce 3.7 ms (107 calls), lm_head (cuBLAS WMMA at M=4) 2.8 ms.
+- The checkpoint's dense BF16 weights are 16 GB (experts: 60 GB in FP4). Reading the dense half alone takes about 30 ms per step at the ~200 GB/s we measure. Quantizing them would be the next big lever, and it is the one we don't pull.
+- Large decode GEMMs run at 79–89% of the 273 GB/s peak; the hyper-connection mix at about 71%.
+
+**Against the SGLang cookbook's dual-Spark numbers.** The official cookbook cell for two Sparks at TP=2 (random 1024-in / 256-out prompts, concurrency 1) reports TTFT 457 ms and TPOT 19.94 ms. The same benchmark on our production on 2026-10-25 (8 requests, starting from an idle 975 MHz clock): TTFT median 518 ms, TPOT median 19.96 ms, acceptance length 3.03. Per-token speed is the same as theirs, with a file-backed PLE table and about 25 GB more free memory per node (their 0.85 memory fraction leaves 8–12 GiB). TTFT is about 13% higher; our requests started from the idle clock cap.
+
+**2026-10-10** (adaptive depth, 2200 MHz cap; two boots), before the resident PLE table:
 
 | | Fixed 3/1/4 + ring fix, same cap | **Production (adaptive)** |
 |---|---|---|
@@ -81,6 +114,19 @@ The CUDA-graph Triton kernel matches the host builders at 1, 2, 3 and 5 groups (
 - mv_niah easy/medium are low on all three. That is the model finding only some of several values, not a deployment effect.
 - Speed with the ring fix alone is unchanged, and the JSON prompt is byte-identical to the stock layout.
 
+## Prefill on new text
+
+Prompts the server has never seen, so there is no prefix-cache hit, measured with [tools/bench/prefill_probe.py](../tools/bench/prefill_probe.py) and `max_tokens` 1:
+
+| Prompt | Before the resident table (2026-10-15 morning) | Resident table, first read | Same text, re-read with a new opening |
+|---|---|---|---|
+| zh, 18.6k tokens | 273–891 tok/s (similar texts) | 2,315 tok/s | about 3,000 |
+| ja, 9.9k tokens | | 2,395 | |
+| zh, 24.0k / 23.9k tokens (after patch 0010) | | 2,606 / 3,054 | 3,091 / 3,095 |
+| ja, 5.4k / 11.0k tokens (after patch 0010) | | 2,937 / 3,029 | 2,981 / 3,038 |
+
+Zero disk reads and zero major faults on both nodes once the table is resident. Sweep on 2026-11-07 (unique prefix, corpus text): 1k tokens 0.53–0.74 s, 2k 0.75 s (2,640 tok/s), 4k 1.37 s (2,970), 8k 2.78 s (2,980), 17.6k 5.72 s (3,070).
+
 ## PLE placement: `file` vs `pinned`
 
 Same commit and flags, before patches 0002–0008:
@@ -100,18 +146,23 @@ Moving the 23.8 GiB/rank table out of unified memory made decode *faster* and fr
 |---|---|---|
 | Without reuse (delete the table and rebuild) | 8.5–12 min | ~27–29 GB |
 | First boot with reuse (builds the table and sidecar) | 514 s | ~29 GB |
-| Reuse boot | **468 s** | **2.7 GB** (rank 0) / 1.8 GB (rank 1): logs and JIT cache |
+| Reuse boot (2026-10-08) | 468 s | 2.7 GB (rank 0) / 1.8 GB (rank 1): logs, JIT cache, swap-out at load |
+| Reuse boot with drop-cache-after-load and the malloc settings (2026-10-15 13:44) | 8 min 20 s | 181 MB / 169 MB |
+| **Current**: plus patches 0010–0015 (2026-10-15 22:12) | **3 min 17 s** | **42 MB / 83 MB** |
+| Cold power-on after the 2026-11-02 OTA (checkpoint read from SSD) | 4 min 03 s | — |
 
+- Boot times are to `/health`. The PLE prewarm then takes 25–47 s in the background.
 - **Byte-exact check after reuse:** 64/64 shards identical to the checkpoint on both ranks (`tools/ple/full_compare.py`). Table hashes stayed unchanged after serving requests.
-- **Idle SSD writes per node:** about 2–6 GB/day after the changes in [system/](../system). Most of that comes from other services on the box.
-- **SSD wear at the time of writing:** 1.68 TB written, 0% life used, 0 media errors.
+- **Idle SSD writes per node:** 0.1–0.35 GB/day since the changes in [system/](../system), down from 7–10 GB/day. Most of what remains comes from other services on the box.
+- **SSD wear on 2026-11-08:** 1.95 TB written on rank 0, 1.42 TB on rank 1, 0% life used, 0 media errors.
 
 ## Memory (steady state, model loaded)
 
-- `free` shows 35–39 GB available, of which about 33 GB is page cache (mostly the PLE table).
-- Swap stays static: no swap-out under load.
+- 2026-11-27, server up 4.8 days: `free -g` on rank 0 shows 36 GB available and 35 GB buff/cache. The PLE table is 99.9–100% resident on both nodes.
+- The scheduler's anonymous memory stays at about 4.2–4.6 GB per node (checked 2026-10-25 after six days).
+- Swap goes to zram first; on 2026-11-27 `/swap.img` held 0 B on both nodes.
 - Adaptive depth adds about 1.3 GB of GPU memory.
-- After a long evaluation night the scheduler's Python heap had grown to 12–13 GB per node and available memory fell to 26–31 GB. It was flat when idle. A torch profiler run inside our benchmark window was one contributor; the window script in this repo does not run one.
+- After a long evaluation night before 2026-10-15, the scheduler's Python heap had grown to 12–13 GB per node and available memory fell to 26–31 GB. It was flat when idle. A torch profiler run inside our benchmark window was the main contributor; the window script in this repo does not run one.
 - Weights take 43.3 GB on rank 0 (main model).
 
 ## Power and clocks (GPU rail only, from `nvidia-smi`; wall power not measured)
@@ -130,6 +181,8 @@ Moving the 23.8 GiB/rank table out of unified memory made decode *faster* and fr
 ## Accuracy
 
 **GSM8K**, using the checkpoint author's protocol (`tools/eval/run_gsm8k.sh`): all 1319 questions, thinking on, T=0.6, top-p 0.95, max_tokens 8192, seed 0, 4 threads. The run took 101 minutes.
+
+On 2026-11-13 we re-ran it at three temperatures on the current production config (table in [decisions.md](decisions.md#default-temperature-06)): 97.19% at 0.3 and 96.97% at both 0.6 and 1.0. The 0.6 run is five questions below the 2026-10-10 run and 0.15 points below the author's BF16 band (97.12–97.50), so by our own gate 3 it is a miss that we have not resolved. In between we enabled `--reasoning-parser qwen3`, which changes how answers are extracted slightly, and we have not compared the two runs question by question. Truncation (10 of 1,319) and tokens per question (393 mean) did not grow.
 
 | | Fixed 3/1/4, stock ring (2026-10-09) | Fixed 3/1/4, ring fix | **Production: adaptive** (2026-10-10) | Checkpoint author (same weights, B200) |
 |---|---|---|---|---|

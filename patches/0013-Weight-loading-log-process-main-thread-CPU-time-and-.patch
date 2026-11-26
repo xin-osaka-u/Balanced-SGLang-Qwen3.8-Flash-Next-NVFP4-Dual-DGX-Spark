@@ -1,0 +1,85 @@
+From c244098275cb3915800360baac2484762425cf27 Mon Sep 17 00:00:00 2001
+From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 21:28:45 +0900
+Subject: [PATCH 13/16] Weight loading: log process/main-thread CPU time and
+ page faults around the load, progress on every rank
+
+Rank 0 loads the same 197 files 2.5x slower than rank 1 on the dual-Spark box
+(309 s vs 126 s on 2026-10-15) and nothing static differs; these lines show
+whether the slow rank is CPU-bound, waiting on its reader threads, or faulting.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ python/sglang/srt/model_executor/model_runner.py |  6 ++++++
+ python/sglang/srt/model_loader/weight_utils.py   | 13 +++++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 8ed6f94a26..8ac2a79427 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -18,6 +18,8 @@ from __future__ import annotations
+ import contextlib
+ import inspect
+ import logging
++import resource
++import os
+ import time
+ from dataclasses import dataclass
+ from typing import Callable, List, Optional, Union
+@@ -1191,6 +1193,8 @@ class ModelRunner:
+         before_avail_memory = get_available_gpu_memory(self.device, self.gpu_id)
+         logger.info(
+             f"Load weight begin. avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
++            f" | proc cpu user={os.times().user:.0f}s sys={os.times().system:.0f}s, main thread cpu={time.thread_time():.0f}s,"
++            f" minflt={resource.getrusage(resource.RUSAGE_SELF).ru_minflt} majflt={resource.getrusage(resource.RUSAGE_SELF).ru_majflt}"
+         )
+ 
+         # This can reduce thread conflicts and speed up weight loading.
+@@ -1288,6 +1292,8 @@ class ModelRunner:
+                 f"{quant_str + ', ' if quant_str else ''}"
+                 f"avail mem={after_avail_memory:.2f} GB, "
+                 f"mem usage={self.weight_load_mem_usage:.2f} GB."
++                f" | proc cpu user={os.times().user:.0f}s sys={os.times().system:.0f}s, main thread cpu={time.thread_time():.0f}s,"
++                f" minflt={resource.getrusage(resource.RUSAGE_SELF).ru_minflt} majflt={resource.getrusage(resource.RUSAGE_SELF).ru_majflt}"
+             )
+ 
+         report_online_quantization(
+diff --git a/python/sglang/srt/model_loader/weight_utils.py b/python/sglang/srt/model_loader/weight_utils.py
+index 82951f9f19..9394314c4e 100644
+--- a/python/sglang/srt/model_loader/weight_utils.py
++++ b/python/sglang/srt/model_loader/weight_utils.py
+@@ -13,6 +13,7 @@ import itertools
+ import json
+ import logging
+ import os
++import time
+ import re
+ import struct
+ import tempfile
+@@ -1273,10 +1274,22 @@ def buffered_multi_thread_safetensors_weights_iterator(
+             bar_format=BAR_FORMAT,
+             position=tqdm._get_free_pos(),
+         ) as pbar:
++            _t_start = time.perf_counter()
++            _done = 0
+             while pending:
+                 st_file, future = pending.popleft()
++                _t_wait = time.perf_counter()
+                 state_dict = future.result()
++                _wait_s = time.perf_counter() - _t_wait
+                 del future  # let GC reclaim the Future's internal result
++                _done += 1
++                if _done % 40 == 0 or _done == len(hf_weights_files):
++                    # Progress on every rank (tqdm shows only on rank 0): wall so far and how long
++                    # this file's read was waited for (0 = the reader threads are ahead of the consumer).
++                    logger.info(
++                        "weight files %d/%d at %.0f s (last wait for reader %.2f s, main thread cpu %.0f s)",
++                        _done, len(hf_weights_files), time.perf_counter() - _t_start, _wait_s, time.thread_time(),
++                    )
+ 
+                 # Replenish: submit the next file to keep the buffer full.
+                 next_file = next(file_iter, None)
+-- 
+2.43.0
+

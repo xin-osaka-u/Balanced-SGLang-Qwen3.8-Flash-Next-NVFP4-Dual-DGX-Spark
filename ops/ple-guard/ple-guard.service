@@ -1,0 +1,7 @@
+[Unit]
+Description=PLE table page-cache residency guard (both nodes)
+
+[Service]
+Type=oneshot
+# Absolute path to your clone; %h is your home directory.
+ExecStart=%h/Balanced-SGLang-Qwen3.8-Flash-Next-NVFP4-Dual-DGX-Spark/ops/ple-guard/ple_guard.sh

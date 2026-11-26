@@ -9,21 +9,29 @@ be drafted (that step falls back to the target's own token).
 score(token) = sum of wordfreq frequencies of the words it appears in (zh, ja, en)
              + structural tokens (digits, JSON punctuation, whitespace)
              + optional: your own corpus (--corpus), weighted heavily
+             + optional: code and docs already on the box (--code), same weight
 Special tokens are always kept. Under TP the lm_head is vocab-sharded, so we keep
 the top PER_RANK ids inside each rank's shard; that keeps the shards balanced
 (no padding) and the sliced draft head the same size on every rank.
 
-We built our production table with a private traffic corpus on top of this. The
-public version below (wordfreq only) shares 94.2% of its ids with our production
-table; it is what we recommend starting from; measure
-acceptance length on your own prompts before and after.
+Our production table (since 2026-11-12) is wordfreq + a private traffic corpus +
+--code. Without --code, 17-30% of the tokens in code output fell outside the
+table; adding it sped up Python/TypeScript output by about 20% with prose and
+JSON unchanged (docs/decisions.md). --code reads open-source files that ship with
+Ubuntu (Python stdlib and dist-packages, JS, shell, C headers, READMEs, JSON/YAML),
+so the result drifts by a few ids after package upgrades. --docs-glob adds more
+Markdown (we also used SGLang's docs/ tree). Measure acceptance length on your
+own prompts before and after.
 
 usage: python build_hot_tokens.py --tokenizer MODEL/tokenizer.json --out hot.pt
          [--per-rank 32768] [--tp 2] [--lm-head-rows 248320] [--corpus my.txt]
+         [--code [--docs-glob 'path/to/docs/**/*.md']]
 """
 import argparse
 import collections
+import glob
 import json
+import zlib
 
 import torch
 from tokenizers import Tokenizer
@@ -38,6 +46,11 @@ ap.add_argument("--lm-head-rows", type=int, default=248320,
                 help="lm_head rows in the checkpoint (text_config.vocab_size, padded)")
 ap.add_argument("--corpus", help="optional text file of your own prompts/outputs")
 ap.add_argument("--corpus-weight", type=float, default=5.0)
+ap.add_argument("--code", action="store_true",
+                help="add a code/docs corpus from files that ship with Ubuntu (see above)")
+ap.add_argument("--code-weight", type=float, default=5.0)
+ap.add_argument("--docs-glob", action="append", default=[],
+                help="extra Markdown/doc files for --code (repeatable glob)")
 a = ap.parse_args()
 
 tok = Tokenizer.from_file(a.tokenizer)
@@ -73,6 +86,51 @@ for s in structural:
         score[i] += 1.0
 for i in specials:
     score[i] += 100.0
+
+
+def files(pats, cap):
+    out = []
+    for p in pats:
+        out += glob.glob(p, recursive=True)
+    return sorted(set(out))[:cap]
+
+
+def read(fs, cap):
+    text = ""
+    for f in fs:
+        try:
+            s = open(f, errors="ignore").read()
+        except Exception:
+            continue
+        if "\x00" in s[:2000]:  # binary
+            continue
+        text += s[:60000] + "\n"
+        if len(text) > cap:
+            break
+    return text[:cap]
+
+
+if a.code:
+    groups = {
+        "python": files(["/usr/lib/python3/dist-packages/**/*.py", "/usr/lib/python3.12/**/*.py"], 4000),
+        "js/ts": files(["/usr/share/**/*.js", "/usr/lib/node_modules/**/*.js",
+                        "/usr/lib/node_modules/**/*.ts"], 1500),
+        "shell": files(["/usr/bin/*.sh", "/etc/init.d/*", "/usr/share/**/*.sh"], 800),
+        "c/c++": files(["/usr/include/**/*.h", "/usr/include/**/*.hpp"], 2500),
+        "markdown/docs": files(a.docs_glob + ["/usr/share/doc/**/README*"], 600),
+        "json/yaml/toml": files(["/usr/share/**/*.json", "/etc/**/*.yaml", "/etc/**/*.yml",
+                                 "/usr/lib/python3/dist-packages/**/*.toml"], 800),
+    }
+    code = collections.Counter()
+    for g, fs in groups.items():
+        # Half of the files by path hash; we kept the other half as a held-out check.
+        ids = tok.encode(read([f for f in fs if zlib.crc32(f.encode()) % 2 == 0], 1_500_000),
+                         add_special_tokens=False).ids
+        code.update(ids)
+        print(f"code corpus {g}: {len(fs)} files, {len(ids)} tokens")
+    ctot = sum(code.values()) or 1
+    for i, c in code.items():
+        score[i] += a.code_weight * c / ctot
 
 hot = []
 for r in range(a.tp):

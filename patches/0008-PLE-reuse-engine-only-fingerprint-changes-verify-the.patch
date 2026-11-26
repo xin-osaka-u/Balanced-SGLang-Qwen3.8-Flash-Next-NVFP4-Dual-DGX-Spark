@@ -1,8 +1,8 @@
 From cb51259d63bab0dcac73261f750f6ebc2fc39158 Mon Sep 17 00:00:00 2001
 From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
 Date: Thu, 8 Oct 2026 21:44:05 +0900
-Subject: [PATCH 8/8] PLE reuse: engine-only fingerprint changes verify the old
- table instead of rebuilding
+Subject: [PATCH 08/16] PLE reuse: engine-only fingerprint changes verify the
+ old table instead of rebuilding
 
 sglang_version and loader_code_sha256 are soft keys: when only they differ the
 table is still mapped read-only and every shard is verified against the

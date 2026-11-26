@@ -1,0 +1,48 @@
+From f36d314bd9aa13e5ef6e44cde68c67b4fa929499 Mon Sep 17 00:00:00 2001
+From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 21:52:15 +0900
+Subject: [PATCH 15/16] Qwen4-Exp: weight_scale check finds the checkpoint path
+ through text_config, the PLE fingerprint or the server args, and warns
+ instead of silently skipping
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ python/sglang/srt/models/qwen4_exp.py | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 926e293e4b..c6e4fd652d 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2187,9 +2187,27 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+         skips it leaves the init value (1.0) in place and the model emits garbage
+         while reporting a clean boot (seen 2026-10-15). Fail the boot instead.
+         """
+-        model_path = getattr(self.config, "_name_or_path", None)
++        candidates = [
++            getattr(self.config, "_name_or_path", None),
++            getattr(getattr(self.config, "text_config", None), "_name_or_path", None),
++        ]
++        for module in self.modules():
++            fp = getattr(module, "_ple_fingerprint", None)
++            if fp:
++                candidates.append(fp.get("model_path"))
++        try:
++            from sglang.srt.server_args import get_global_server_args
++
++            candidates.append(getattr(get_global_server_args(), "model_path", None))
++        except Exception:  # noqa: BLE001
++            pass
++        model_path = next((c for c in candidates if c and os.path.isdir(str(c))), None)
+         index = os.path.join(str(model_path or ""), "model.safetensors.index.json")
+         if not model_path or not os.path.isfile(index):
++            logger.warning(
++                "PLE table: weight_scale check skipped, no checkpoint index found (model path %r)",
++                model_path,
++            )
+             return
+         try:
+             with open(index, "r", encoding="utf-8") as f:
+-- 
+2.43.0
+

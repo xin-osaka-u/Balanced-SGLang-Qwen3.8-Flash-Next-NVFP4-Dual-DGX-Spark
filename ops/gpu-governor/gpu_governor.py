@@ -34,6 +34,13 @@ few watts) and nvidia-smi cannot fix it; only a power drain can.
 
 Stdlib only (Python 3.10+). GOV_DRY_RUN=1 samples and logs decisions but never
 calls nvidia-smi -lgc/-rgc; use it to observe before trusting it with clocks.
+
+Sample CSV (GOV_LOG_CSV): a row is written only when something changed since the
+last written row (mode, alarm, pstate, event reasons, or clock/power/util/temp
+beyond GOV_CSV_*_DELTA_*), plus a heartbeat row every GOV_CSV_HEARTBEAT_S.
+Candidates are evaluated every GOV_CSV_EVERY_S. Idle costs ~300 rows/day instead
+of 8600, which matters on an NVMe where every append is a 4 KiB page rewrite.
+GOV_CSV_HEARTBEAT_S=0 restores a row every GOV_CSV_EVERY_S.
 """
 from __future__ import annotations
 
@@ -81,7 +88,12 @@ class Config:
     alarm_repeat_s: float = 3600.0       # re-run the alert command at most this often
     alert_cmd: str = ""                  # shell command, message in $GOV_ALERT_MSG
     csv_path: str = ""                   # sample log; "" disables
-    csv_every_s: float = 10.0
+    csv_every_s: float = 10.0               # evaluate a candidate row this often
+    csv_heartbeat_s: float = 300.0           # write a row at least this often (0 = every candidate)
+    csv_clock_delta_mhz: int = 100           # change thresholds that make a candidate row worth writing
+    csv_power_delta_w: float = 3.0
+    csv_util_delta_pct: int = 15
+    csv_temp_delta_c: float = 3.0
     dry_run: bool = False
     apply_fail_limit: int = 3            # consecutive nvidia-smi failures before fail-safe
 
@@ -108,6 +120,11 @@ class Config:
         c.alert_cmd = g("ALERT_CMD", "")
         c.csv_path = g("LOG_CSV", "").strip()
         c.csv_every_s = float(g("CSV_EVERY_S", c.csv_every_s))
+        c.csv_heartbeat_s = float(g("CSV_HEARTBEAT_S", c.csv_heartbeat_s))
+        c.csv_clock_delta_mhz = int(g("CSV_CLOCK_DELTA_MHZ", c.csv_clock_delta_mhz))
+        c.csv_power_delta_w = float(g("CSV_POWER_DELTA_W", c.csv_power_delta_w))
+        c.csv_util_delta_pct = int(g("CSV_UTIL_DELTA_PCT", c.csv_util_delta_pct))
+        c.csv_temp_delta_c = float(g("CSV_TEMP_DELTA_C", c.csv_temp_delta_c))
         c.dry_run = g("DRY_RUN", "0").strip() not in ("", "0", "false", "no")
         c.apply_fail_limit = int(g("APPLY_FAIL_LIMIT", c.apply_fail_limit))
         if c.role not in ("master", "worker"):
@@ -218,7 +235,10 @@ class Governor:
         self.alarm_at = 0.0
         self.transitions = 0
         self.started = clock()
-        self._csv_last = 0.0
+        self._csv_last = 0.0             # last candidate evaluation
+        self._csv_written = 0.0          # last row actually written (heartbeat clock)
+        self._csv_prev_key: Optional[tuple] = None
+        self._csv_prev_sample: Optional[Sample] = None
         self._csv = None
         if cfg.csv_path:
             os.makedirs(os.path.dirname(cfg.csv_path) or ".", exist_ok=True)
@@ -397,6 +417,21 @@ class Governor:
                 "uptime_s": round(self.now() - self.started),
             }
 
+    def _csv_worth_writing(self, s: Optional[Sample], key: tuple, now: float) -> bool:
+        """Change-driven sample log: write on state change, threshold crossing, or heartbeat."""
+        c = self.cfg
+        if self._csv_prev_key is None or key != self._csv_prev_key:
+            return True
+        if c.csv_heartbeat_s <= 0 or now - self._csv_written >= c.csv_heartbeat_s:
+            return True
+        p = self._csv_prev_sample
+        if not (s and s.ok and p and p.ok):
+            return False  # ok-state changes are part of the key
+        return (abs(s.clock_mhz - p.clock_mhz) >= c.csv_clock_delta_mhz
+                or abs(s.power_w - p.power_w) >= c.csv_power_delta_w
+                or abs(s.util_pct - p.util_pct) >= c.csv_util_delta_pct
+                or abs(s.temp_c - p.temp_c) >= c.csv_temp_delta_c)
+
     def _csv_row(self, force: bool = False) -> None:
         if not self._csv:
             return
@@ -406,6 +441,13 @@ class Governor:
                 return
             self._csv_last = now
             s = self.last_sample
+            key = (self.mode, bool(s and s.ok), s.pstate if s and s.ok else "",
+                   s.event_reasons if s and s.ok else "", self.alarm)
+            if not force and not self._csv_worth_writing(s, key, now):
+                return
+            self._csv_written = now
+            self._csv_prev_key = key
+            self._csv_prev_sample = s
             row = [f"{now:.0f}", time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)), self.cfg.role, self.mode]
             if s and s.ok:
                 row += [s.clock_mhz, f"{s.power_w:.2f}", f"{s.temp_c:.0f}", s.util_pct, s.pstate, s.event_reasons]

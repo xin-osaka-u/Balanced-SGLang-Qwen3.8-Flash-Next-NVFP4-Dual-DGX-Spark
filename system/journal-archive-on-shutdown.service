@@ -1,0 +1,16 @@
+[Unit]
+Description=Copy the in-RAM journal to /var/log/journal at shutdown (journald Storage=volatile)
+DefaultDependencies=no
+After=systemd-journald.service local-fs.target
+Before=shutdown.target umount.target
+Conflicts=shutdown.target
+RequiresMountsFor=/var/log/journal
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/bin/sh -c 'id=$(cat /etc/machine-id); ts=$(date +%%Y%%m%%d-%%H%%M%%S); mkdir -p /var/log/journal/$id; for f in /run/log/journal/*/*.journal; do [ -f "$f" ] || continue; b=$(basename "$f" .journal); cp -a "$f" "/var/log/journal/$id/$b@shutdown-$ts.journal"; done; sync'
+
+[Install]
+WantedBy=multi-user.target

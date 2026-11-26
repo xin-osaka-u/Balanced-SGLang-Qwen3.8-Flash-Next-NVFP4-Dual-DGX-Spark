@@ -1,0 +1,575 @@
+From 8c4d7f2f69020ad190c36bebc70bac2e465ff35f Mon Sep 17 00:00:00 2001
+From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 19:58:29 +0900
+Subject: [PATCH 10/16] PLE file backend: populate the whole table after load;
+ reuse by table digest without reading the n-gram shards
+
+* SGLANG_QWEN4_PLE_FILE_POPULATE=1: after the weights are loaded, a background
+  thread streams the table file into the page cache and madvise(MADV_POPULATE_READ)s
+  the mapping in 1 GiB slices, so the gather kernel never takes a host page fault
+  (measured on GB10: fresh-text prefill 10-25% below a warm re-read with zero disk
+  reads, because of device-side faults on unmapped page-cache pages). Implies no RSS trim.
+* Reuse: the sidecar now carries a digest of 257 sampled 64 KiB windows of the table
+  file. When the engine fingerprint matches exactly and the digest matches, the
+  checkpoint n-gram shard files (51 GB here) are left out of the weight iterator via
+  the model's allow_patterns_overrides instead of being streamed through the loader
+  for a 32-window comparison. Engine changes or a digest mismatch keep the per-shard
+  check; SGLANG_QWEN4_PLE_REUSE_FULL_CHECK=1 forces it.
+* The MTP draft (no PLE layers) also leaves the n-gram shard files out.
+* Loader: allow_patterns_overrides are a union of patterns, not the
+  safetensors -> bin -> pt fallback chain (the loop used to stop at the first pattern
+  with a match).
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ python/sglang/srt/environ.py                  |   5 +
+ python/sglang/srt/model_loader/loader.py      |   9 +-
+ python/sglang/srt/models/qwen4_exp.py         |  78 ++++++++--
+ python/sglang/srt/models/qwen4_exp_mtp.py     |  21 +++
+ .../sglang/srt/models/qwen4_exp_ple_reuse.py  |  92 ++++++++++--
+ .../sglang/srt/models/qwen4_exp_ple_table.py  | 136 ++++++++++++++++--
+ 6 files changed, 313 insertions(+), 28 deletions(-)
+
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 648131a5ac..8a52ea9d7b 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -316,6 +316,11 @@ class Envs:
+     # sizes the KV pool. Cap its resident set; 0 disables the trim.
+     SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB = EnvFloat(8.0)
+     SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
++    # The opposite policy for boxes with room for the whole table: once the
++    # weights are loaded, stream the table into the page cache and map all of
++    # it into this process's page tables (madvise(MADV_POPULATE_READ)), so the
++    # gather kernel never takes a host page fault. Turns the RSS trim off.
++    SGLANG_QWEN4_PLE_FILE_POPULATE = EnvBool(False)
+     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
+     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
+     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
+diff --git a/python/sglang/srt/model_loader/loader.py b/python/sglang/srt/model_loader/loader.py
+index d60efacb38..4d8d169601 100644
+--- a/python/sglang/srt/model_loader/loader.py
++++ b/python/sglang/srt/model_loader/loader.py
+@@ -538,7 +538,14 @@ class DefaultModelLoader(BaseModelLoader):
+ 
+         hf_weights_files: List[str] = []
+         for pattern in allow_patterns:
+-            hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
++            matched = glob.glob(os.path.join(hf_folder, pattern))
++            hf_weights_files += matched
++            if allow_patterns_overrides is not None:
++                # Overrides are a union of patterns ("load exclusively using
++                # these"), not the safetensors -> bin -> pt fallback chain.
++                if matched and pattern.endswith(".safetensors"):
++                    use_safetensors = True
++                continue
+             if len(hf_weights_files) > 0:
+                 if pattern.endswith(".safetensors"):
+                     use_safetensors = True
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index f71019b000..ba5c6a8221 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1,5 +1,6 @@
+ """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
+ 
++import os
+ import math
+ from contextlib import nullcontext
+ from typing import Any, Iterable, Optional, Set, Tuple, Union
+@@ -965,7 +966,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         self._ple_storage = getattr(host_table, "_sglang_ple_storage", None)
+         self._ple_keepalive = getattr(host_table, "_sglang_ple_keepalive", None)
+         self._ple_file_path = getattr(host_table, "_sglang_ple_file_path", None)
++        self._ple_skip_checkpoint = bool(
++            getattr(host_table, "_sglang_ple_skip_checkpoint", False)
++        )
+         self._ple_stats = {"copied": 0, "verified": 0, "rows": 0}
++        self._file_populator = None
+         self._ple_finalized = False
+         # Only the file backend has anything to prefetch (rows live on storage).
+         self._file_prefetcher = make_ple_file_prefetcher(host_table)
+@@ -995,17 +1000,26 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+         from sglang.srt.models import qwen4_exp_ple_reuse as _reuse
+ 
+         if self._ple_reused:
+-            logger.info(
+-                "PLE table: reused %s, %d/%d shards verified against the checkpoint (%d rows), 0 written",
+-                self._ple_file_path,
+-                self._ple_stats["verified"],
+-                self._ple_stats["verified"] + self._ple_stats["copied"],
+-                self._ple_stats["rows"],
+-            )
++            if self._ple_skip_checkpoint:
++                logger.info(
++                    "PLE table: reused %s, table digest verified, checkpoint n-gram shards not read, 0 written",
++                    self._ple_file_path,
++                )
++            else:
++                logger.info(
++                    "PLE table: reused %s, %d/%d shards verified against the checkpoint (%d rows), 0 written",
++                    self._ple_file_path,
++                    self._ple_stats["verified"],
++                    self._ple_stats["verified"] + self._ple_stats["copied"],
++                    self._ple_stats["rows"],
++                )
+             if _reuse.refresh_sidecar_if_changed(
+-                self._ple_file_path, self._ple_fingerprint, dict(self._ple_stats)
++                self._ple_file_path,
++                self._ple_fingerprint,
++                dict(self._ple_stats),
++                nbytes=int(self._ple_storage.numel()),
+             ):
+-                logger.info("PLE table: sidecar fingerprint refreshed after an engine change")
++                logger.info("PLE table: sidecar refreshed (engine fingerprint and/or table digest)")
+         else:
+             _reuse.finalize_build(
+                 self._ple_storage, self._ple_file_path, self._ple_fingerprint, dict(self._ple_stats)
+@@ -1017,6 +1031,13 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+                 self._ple_stats["rows"],
+             )
+         self._ple_finalized = True
++        # Weights are loaded, so the load-time memory peak is over: now make the
++        # whole table resident and mapped (no-op unless SGLANG_QWEN4_PLE_FILE_POPULATE=1).
++        from sglang.srt.models import qwen4_exp_ple_table as _table_mod
++
++        self._file_populator = _table_mod.make_ple_file_populator(
++            self._ple_storage, self._ple_file_path
++        )
+ 
+     def allocate_output(
+         self, shape: Tuple[int, ...], device: torch.device
+@@ -2056,6 +2077,43 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+         return model_output
+ 
+ 
++def _ple_loader_file_overrides(model: nn.Module) -> Optional[list]:
++    """Checkpoint files to load when a reused PLE table was verified by digest.
++
++    The n-gram shard files (``ple_files`` of the sidecar fingerprint; 51 GB for
++    Qwen3.8-Flash-Next) only feed the table, so the weight iterator skips them.
++    ``None`` keeps the loader's default file set.
++    """
++    for module in model.modules():
++        if not getattr(module, "_ple_skip_checkpoint", False):
++            continue
++        fp = getattr(module, "_ple_fingerprint", None) or {}
++        model_path = fp.get("model_path")
++        skip = {entry[0] for entry in fp.get("ple_files", [])}
++        if not model_path or not skip or not os.path.isdir(model_path):
++            return None
++        keep = sorted(
++            name
++            for name in os.listdir(model_path)
++            if name.endswith(".safetensors") and name not in skip
++        )
++        if not keep:
++            return None
++        skipped_bytes = sum(
++            os.path.getsize(os.path.join(model_path, name))
++            for name in skip
++            if os.path.exists(os.path.join(model_path, name))
++        )
++        logger.info(
++            "PLE table: weight loader skips %d n-gram shard files (%.1f GiB); %d files remain",
++            len(skip),
++            skipped_bytes / 2**30,
++            len(keep),
++        )
++        return keep
++    return None
++
++
+ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
+     hf_to_sglang_mapper = None
+@@ -2074,6 +2132,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+         language_model_cls=Qwen4ExpVLModel,
+     ) -> None:
+         super().__init__(config, quant_config, prefix, language_model_cls)
++        # Read by the weight loader (Source.init_new); None = default file set.
++        self.allow_patterns_overrides = _ple_loader_file_overrides(self)
+         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
+             self.config, "rope_scaling", {}
+         )
+diff --git a/python/sglang/srt/models/qwen4_exp_mtp.py b/python/sglang/srt/models/qwen4_exp_mtp.py
+index 3e4d971571..0e3aeae61b 100644
+--- a/python/sglang/srt/models/qwen4_exp_mtp.py
++++ b/python/sglang/srt/models/qwen4_exp_mtp.py
+@@ -1,5 +1,6 @@
+ """Inference-only Qwen4-Exp MTP speculative decoding."""
+ 
++import os
+ import copy
+ import logging
+ from contextlib import ExitStack
+@@ -24,6 +25,24 @@ from sglang.srt.utils import add_prefix, is_npu
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _mtp_loader_file_overrides(config: PretrainedConfig) -> Optional[list]:
++    """The draft has no PLE layers, so the checkpoint's n-gram shard files are never needed."""
++    model_path = getattr(config, "_name_or_path", None)
++    if not model_path or not os.path.isdir(model_path):
++        return None
++    from sglang.srt.models import qwen4_exp_ple_reuse as _reuse
++
++    skip = {entry[0] for entry in _reuse._ple_checkpoint_files(model_path)}
++    if not skip:
++        return None
++    keep = sorted(
++        name
++        for name in os.listdir(model_path)
++        if name.endswith(".safetensors") and name not in skip
++    )
++    return keep or None
++
++
+ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+     def __init__(
+         self,
+@@ -32,6 +51,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+         prefix: str = "",
+     ) -> None:
+         nn.Module.__init__(self)
++        # Read by the weight loader (Source.init_new); None = default file set.
++        self.allow_patterns_overrides = _mtp_loader_file_overrides(config)
+ 
+         self.is_multimodal = hasattr(config, "text_config")
+         if self.is_multimodal:
+diff --git a/python/sglang/srt/models/qwen4_exp_ple_reuse.py b/python/sglang/srt/models/qwen4_exp_ple_reuse.py
+index c0075a6beb..4cccdd87fd 100644
+--- a/python/sglang/srt/models/qwen4_exp_ple_reuse.py
++++ b/python/sglang/srt/models/qwen4_exp_ple_reuse.py
+@@ -20,9 +20,16 @@ boot (25.6 GiB per TP rank here). This module adds:
+ Every rank verifies its own rows against the checkpoint, so two ranks can never
+ disagree on content even if one rebuilds while the other reuses.
+ 
++* a **table digest** in the sidecar (sampled 64 KiB windows of the table file,
++  written after a build or a verified reuse): when the fingerprint matches
++  exactly and the digest still matches the file, the checkpoint's n-gram shard
++  files are not read at all (``can_skip_checkpoint_check``). Any engine change
++  (soft fingerprint keys) or digest mismatch falls back to the per-shard check.
++
+ Env:
+-  SGLANG_QWEN4_PLE_REUSE=0           force a rebuild (sidecar is removed first)
+-  SGLANG_QWEN4_PLE_REUSE_WINDOWS=N   sampled windows per shard (default 32)
++  SGLANG_QWEN4_PLE_REUSE=0            force a rebuild (sidecar is removed first)
++  SGLANG_QWEN4_PLE_REUSE_WINDOWS=N    sampled windows per shard (default 32)
++  SGLANG_QWEN4_PLE_REUSE_FULL_CHECK=1 always run the per-shard check against the checkpoint
+ """
+ from __future__ import annotations
+ 
+@@ -42,6 +49,8 @@ logger = logging.getLogger(__name__)
+ 
+ SCHEMA = 1
+ _MS_SYNC = 4
++DIGEST_WINDOWS = 256
++DIGEST_WINDOW_BYTES = 1 << 16
+ 
+ # Fingerprint keys that describe the *engine*, not the table's content. When only
+ # these differ, the old table is still mapped read-only and verified shard by shard
+@@ -138,6 +147,52 @@ def compute_fingerprint(
+     return fp
+ 
+ 
++def table_digest(table_path: str, nbytes: int) -> Dict[str, Any]:
++    """sha256 over ``DIGEST_WINDOWS`` evenly spaced 64 KiB windows of the table plus its tail."""
++    h = hashlib.sha256()
++    win = min(DIGEST_WINDOW_BYTES, max(nbytes, 1))
++    last = max(nbytes - win, 0)
++    step = max(nbytes // DIGEST_WINDOWS, 1)
++    offsets = sorted({min((i * step) // 4096 * 4096, last) for i in range(DIGEST_WINDOWS)} | {last})
++    with open(table_path, "rb", buffering=0) as f:
++        for off in offsets:
++            f.seek(off)
++            h.update(f.read(win))
++    return {
++        "schema": 1,
++        "windows": len(offsets),
++        "window_bytes": win,
++        "size": int(nbytes),
++        "sha256": h.hexdigest(),
++    }
++
++
++def full_check_forced() -> bool:
++    return os.environ.get("SGLANG_QWEN4_PLE_REUSE_FULL_CHECK", "0").strip() == "1"
++
++
++def can_skip_checkpoint_check(
++    meta: Optional[Dict[str, Any]], fp: Dict[str, Any], table_path: str, nbytes: int
++) -> Tuple[bool, str]:
++    """Whether the on-disk table is trusted without reading the checkpoint's n-gram shards."""
++    if full_check_forced():
++        return False, "SGLANG_QWEN4_PLE_REUSE_FULL_CHECK=1"
++    if meta is None or not meta.get("complete"):
++        return False, "no complete sidecar"
++    if meta.get("fingerprint") != fp:
++        return False, "fingerprint differs"
++    want = meta.get("table_digest")
++    if not want:
++        return False, "sidecar has no table digest yet"
++    try:
++        have = table_digest(table_path, nbytes)
++    except OSError as exc:
++        return False, f"table digest unreadable ({exc})"
++    if have != want:
++        return False, "table digest mismatch"
++    return True, f"table digest verified ({have['windows']} windows)"
++
++
+ def read_sidecar(table_path: str) -> Optional[Dict[str, Any]]:
+     p = sidecar_path(table_path)
+     try:
+@@ -214,7 +269,14 @@ def finalize_build(storage: torch.Tensor, table_path: str, fp: Dict[str, Any], s
+         os.fsync(fd)
+     finally:
+         os.close(fd)
+-    meta = {"complete": True, "fingerprint": fp, "stats": stats, "written_by": "qwen4_exp_ple_reuse", "schema": SCHEMA}
++    meta = {
++        "complete": True,
++        "fingerprint": fp,
++        "stats": stats,
++        "written_by": "qwen4_exp_ple_reuse",
++        "schema": SCHEMA,
++        "table_digest": table_digest(table_path, int(storage.numel())),
++    }
+     _write_sidecar(table_path, meta)
+ 
+ 
+@@ -233,16 +295,26 @@ def _write_sidecar(table_path: str, meta: Dict[str, Any]) -> None:
+         os.close(dfd)
+ 
+ 
+-def refresh_sidecar_if_changed(table_path: str, fp: Dict[str, Any], stats: Dict[str, int]) -> bool:
+-    """After a verified reuse: record the current engine fingerprint so the next boot matches exactly."""
++def refresh_sidecar_if_changed(
++    table_path: str, fp: Dict[str, Any], stats: Dict[str, int], nbytes: Optional[int] = None
++) -> bool:
++    """After a verified reuse: record the engine fingerprint (and the table digest) so the next boot
++    matches exactly and can skip the checkpoint's n-gram shards."""
+     meta = read_sidecar(table_path)
+-    if meta is None or meta.get("fingerprint") == fp:
++    if meta is None:
+         return False
+     meta = dict(meta)
+-    meta["fingerprint"] = fp
+-    meta["verified_stats"] = stats
+-    _write_sidecar(table_path, meta)
+-    return True
++    changed = False
++    if meta.get("fingerprint") != fp:
++        meta["fingerprint"] = fp
++        meta["verified_stats"] = stats
++        changed = True
++    if nbytes and not meta.get("table_digest"):
++        meta["table_digest"] = table_digest(table_path, int(nbytes))
++        changed = True
++    if changed:
++        _write_sidecar(table_path, meta)
++    return changed
+ 
+ 
+ def remove_sidecar(table_path: str) -> None:
+diff --git a/python/sglang/srt/models/qwen4_exp_ple_table.py b/python/sglang/srt/models/qwen4_exp_ple_table.py
+index fffc0b28ee..bd1cb32421 100644
+--- a/python/sglang/srt/models/qwen4_exp_ple_table.py
++++ b/python/sglang/srt/models/qwen4_exp_ple_table.py
+@@ -35,6 +35,7 @@ import logging
+ import os
+ import re
+ import threading
++import time
+ from concurrent.futures import ThreadPoolExecutor
+ from typing import Optional, Sequence
+ 
+@@ -54,6 +55,7 @@ PLE_OFFLOAD_BACKENDS = ("pinned", "file")
+ _CUDA_DEV_ATTR_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES = 100
+ _MADV_RANDOM = 1
+ _MADV_DONTNEED = 4
++_MADV_POPULATE_READ = 22  # Linux 5.14+
+ _PAGE_SHIFT = 12
+ # One MADV_DONTNEED call takes mmap_lock for its whole range; over the full
+ # 47.7 GiB table that is ~3.5 s during which every fault in the process --
+@@ -222,6 +224,102 @@ class PleFileRssTrimmer:
+         self._stop.set()
+ 
+ 
++class PleFilePopulator:
++    """Make the whole table resident and mapped (``SGLANG_QWEN4_PLE_FILE_POPULATE=1``).
++
++    The gather kernel reads rows through this process's page tables, so a row
++    whose page is in the page cache but not yet in the page tables still costs
++    a device-side fault (measured on a GB10: ~10-25% of a fresh-text prefill
++    even with zero disk reads). On a box with room for the table this thread
++    (1) streams the file once so the page cache fills at sequential speed
++    (``MADV_RANDOM`` on the mapping would otherwise serve populate one 4 KiB
++    page at a time) and (2) ``madvise(MADV_POPULATE_READ)`` over the mapping in
++    slices, so every page is mapped before the first request. Started after
++    the weights are loaded, when the load-time memory peak is over.
++    """
++
++    def __init__(
++        self,
++        addr: int,
++        nbytes: int,
++        path: str,
++        chunk_bytes: int = PLE_FILE_RSS_TRIM_CHUNK_BYTES,
++    ) -> None:
++        self._addr = int(addr)
++        self._nbytes = int(nbytes)
++        self._path = path
++        self._chunk = int(chunk_bytes)
++        self._thread = threading.Thread(
++            target=self._run, name="ple-file-populate", daemon=True
++        )
++
++    def start(self) -> None:
++        self._thread.start()
++
++    def _stream_file(self) -> None:
++        fd = os.open(self._path, os.O_RDONLY)
++        try:
++            try:
++                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
++            except OSError:
++                pass
++            buf = bytearray(16 << 20)
++            view = memoryview(buf)
++            offset = 0
++            while offset < self._nbytes:
++                n = os.preadv(fd, [view], offset)
++                if n <= 0:
++                    break
++                offset += n
++        finally:
++            os.close(fd)
++
++    def _run(self) -> None:
++        try:
++            t0 = time.monotonic()
++            self._stream_file()
++            t1 = time.monotonic()
++            mapped = 0
++            for offset in range(0, self._nbytes, self._chunk):
++                length = min(self._chunk, self._nbytes - offset)
++                if not _madvise(self._addr + offset, length, _MADV_POPULATE_READ):
++                    logger.warning(
++                        "PLE table: populate stopped at %.1f GiB; the rest stays fault-on-demand",
++                        offset / 2**30,
++                    )
++                    break
++                mapped += length
++                time.sleep(0.005)  # let queued faults through between slices
++            rss = _mapping_rss_bytes(self._addr, self._nbytes)
++            logger.info(
++                "PLE table: populated %.1f of %.1f GiB (stream %.1f s, map %.1f s); mapping resident %s",
++                mapped / 2**30,
++                self._nbytes / 2**30,
++                t1 - t0,
++                time.monotonic() - t1,
++                f"{rss / 2**30:.1f} GiB" if rss is not None else "n/a",
++            )
++        except Exception as exc:  # advisory only; never fail the server
++            logger.warning("PLE table: populate skipped (%s)", exc)
++
++
++def make_ple_file_populator(
++    storage: Optional[torch.Tensor], path: Optional[str]
++) -> Optional[PleFilePopulator]:
++    """Start a populator for a file-backed table (``storage`` is its uint8 mapping)."""
++    if storage is None or path is None or not envs.SGLANG_QWEN4_PLE_FILE_POPULATE.get():
++        return None
++    populator = PleFilePopulator(
++        addr=storage.data_ptr(), nbytes=int(storage.numel()), path=path
++    )
++    populator.start()
++    logger.info(
++        "PLE table: populating %.1f GiB into the page cache and this process's page tables in the background",
++        storage.numel() / 2**30,
++    )
++    return populator
++
++
+ def allocate_ple_host_table(
+     shape: Sequence[int],
+     dtype: torch.dtype,
+@@ -253,6 +351,8 @@ def allocate_ple_host_table(
+     path = os.path.join(table_dir, ple_table_file_name(shape, dtype, tag))
+     reuse = False
+     reuse_reason = "no fingerprint"
++    skip_checkpoint = False
++    skip_reason = ""
+     if fingerprint is not None:
+         from sglang.srt.models import qwen4_exp_ple_reuse as _reuse
+ 
+@@ -260,12 +360,18 @@ def allocate_ple_host_table(
+             _reuse.remove_sidecar(path)
+             reuse_reason = "SGLANG_QWEN4_PLE_REUSE=0"
+         else:
+-            reuse, reuse_reason = _reuse.sidecar_matches(
+-                _reuse.read_sidecar(path), fingerprint, path, nbytes
+-            )
++            meta = _reuse.read_sidecar(path)
++            reuse, reuse_reason = _reuse.sidecar_matches(meta, fingerprint, path, nbytes)
+             if not reuse:
+                 # A stale sidecar must not survive a rebuild that may be interrupted.
+                 _reuse.remove_sidecar(path)
++            elif reuse_reason == "ok":
++                # Exact fingerprint match: a sampled digest of the table file itself
++                # replaces the per-shard comparison against the checkpoint, so the
++                # checkpoint's n-gram shard files need not be read at all.
++                skip_checkpoint, skip_reason = _reuse.can_skip_checkpoint_check(
++                    meta, fingerprint, path, nbytes
++                )
+         storage, keepalive = _reuse.map_table(path, nbytes, reuse)
+     else:
+         if not os.path.exists(path) or os.path.getsize(path) != nbytes:
+@@ -274,17 +380,26 @@ def allocate_ple_host_table(
+                 f.truncate(nbytes)
+         storage = torch.from_file(path, shared=True, size=nbytes, dtype=torch.uint8)
+         keepalive = None
++    if reuse and skip_checkpoint:
++        how = (
++            f"REUSED read-only (sidecar matches, {skip_reason}; "
++            "the checkpoint's n-gram shard files will not be read)"
++        )
++    elif reuse:
++        how = (
++            f"REUSED read-only (sidecar matches; {skip_reason or reuse_reason}; "
++            "verifying against the checkpoint)"
++        )
++    else:
++        how = f"rebuild ({reuse_reason})"
+     logger.info(
+-        "PLE table: file-backed mmap %s (%.1f GiB, %s) %s",
+-        path,
+-        nbytes / 2**30,
+-        dtype,
+-        "REUSED read-only (sidecar matches)" if reuse else f"rebuild ({reuse_reason})",
++        "PLE table: file-backed mmap %s (%.1f GiB, %s) %s", path, nbytes / 2**30, dtype, how
+     )
+     _madvise_random(storage, nbytes)
+     table = storage.view(dtype).view(*[int(d) for d in shape])
+     table._sglang_ple_file_path = path  # consumed by PleFilePrefetcher
+     table._sglang_ple_reused = reuse
++    table._sglang_ple_skip_checkpoint = bool(reuse and skip_checkpoint)
+     table._sglang_ple_fingerprint = fingerprint
+     table._sglang_ple_storage = storage
+     table._sglang_ple_keepalive = keepalive
+@@ -322,6 +437,11 @@ def make_ple_file_rss_trimmer(table: torch.Tensor) -> Optional[PleFileRssTrimmer
+     budget_gb = float(envs.SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB.get())
+     if budget_gb <= 0:
+         return None
++    if envs.SGLANG_QWEN4_PLE_FILE_POPULATE.get():
++        logger.info(
++            "PLE table: resident-set trim off (SGLANG_QWEN4_PLE_FILE_POPULATE=1 keeps the whole table mapped)"
++        )
++        return None
+     nbytes = table.numel() * table.element_size()
+     if _mapping_rss_bytes(table.data_ptr(), nbytes) is None:
+         logger.warning(
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
 From 4a6de069441d8ddd3691558cdae73fa9498841b0 Mon Sep 17 00:00:00 2001
 From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
 Date: Thu, 8 Oct 2026 01:22:36 +0900
-Subject: [PATCH 4/8] tune-20261008: plans for fused GDN in_proj (8240,2560),
+Subject: [PATCH 04/16] tune-20261008: plans for fused GDN in_proj (8240,2560),
  (10240,2560), (2560,2560), HC (336,10240)/(320,2560); hook bf16_gemm_dispatch
 
 ---

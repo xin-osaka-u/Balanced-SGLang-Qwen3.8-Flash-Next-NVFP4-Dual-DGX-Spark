@@ -1,0 +1,79 @@
+From c108ed13c68153c9f9d5d32cbad01181620d7bd5 Mon Sep 17 00:00:00 2001
+From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 21:10:29 +0900
+Subject: [PATCH 12/16] Qwen4-Exp: fail the boot when
+ ngram_embedding.weight_scale was not loaded from the checkpoint
+
+A loader file set that leaves out the n-gram file holding the scale keeps the init
+value (1.0) and the model emits garbage while reporting a clean boot (2026-10-15).
+After load_weights, every weight_scale the safetensors index lists must be in the
+loaded buffers.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ python/sglang/srt/models/qwen4_exp.py | 36 +++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 6cc78375fb..926e293e4b 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1,5 +1,6 @@
+ """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
+ 
++import json
+ import os
+ import math
+ from contextlib import nullcontext
+@@ -2179,6 +2180,40 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+             output.hidden_states = hc_hidden_states
+         return output
+ 
++    def _assert_ple_scales_loaded(self, loaded_buffers: Set[str]) -> None:
++        """Every ``ngram_embedding.weight_scale`` the checkpoint index lists must have been loaded.
++
++        The scale lives in one of the n-gram shard files; a loader file set that
++        skips it leaves the init value (1.0) in place and the model emits garbage
++        while reporting a clean boot (seen 2026-10-15). Fail the boot instead.
++        """
++        model_path = getattr(self.config, "_name_or_path", None)
++        index = os.path.join(str(model_path or ""), "model.safetensors.index.json")
++        if not model_path or not os.path.isfile(index):
++            return
++        try:
++            with open(index, "r", encoding="utf-8") as f:
++                weight_map = json.load(f)["weight_map"]
++        except (OSError, ValueError, KeyError) as exc:
++            logger.warning("PLE table: could not read %s (%s); scale check skipped", index, exc)
++            return
++        expected = [
++            k.replace("model.language_model.", "model.")
++            for k in weight_map
++            if k.endswith("ngram_embedding.weight_scale")
++        ]
++        missing = [k for k in expected if k not in loaded_buffers]
++        if missing:
++            raise RuntimeError(
++                "PLE table: ngram_embedding.weight_scale was not loaded from the checkpoint "
++                f"({missing}); the weight loader's file set must include the file holding it "
++                f"({sorted({weight_map[k] for k in weight_map if k.endswith('ngram_embedding.weight_scale')})})."
++            )
++        logger.info(
++            "PLE table: %d ngram_embedding.weight_scale buffer(s) loaded from the checkpoint",
++            len(expected),
++        )
++
+     def _load_qwen4_exp_ple_buffer(
+         self,
+         name: str,
+@@ -2585,6 +2620,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+ 
+         loaded_params.update(loaded_buffers)
+         loaded_params.update(loaded_shard_params)
++        self._assert_ple_scales_loaded(loaded_buffers)
+ 
+         for ple_mod in ple_modules.values():
+             finalize = getattr(ple_mod.ngram_embedding, "finalize_ple_table", None)
+-- 
+2.43.0
+

@@ -1,0 +1,40 @@
+From 9738eeaa6a059a3568ef664b800d4f54a832f939 Mon Sep 17 00:00:00 2001
+From: xin-osaka-u <329067957+xin-osaka-u@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 11:29:29 +0900
+Subject: [PATCH 16/16] sm121 skinny GEMM: plans for the NEXTN verify shapes
+ still on cuBLAS WMMA
+
+(640, 2560) M=4 (shared-expert gate/up and QSA indexer Q/K) and the shared-expert
+down (2560, 320) at M=1-4 were served by cutlass_80_wmma (+ split-K reduce) in the
+verify graph. GB10 isolated: 7.7 -> 4.2 us and 3.9-6.9 -> 2.2-3.4 us.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/sglang/kernels/ops/gemm/sm121_skinny_gemm.py | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/python/sglang/kernels/ops/gemm/sm121_skinny_gemm.py b/python/sglang/kernels/ops/gemm/sm121_skinny_gemm.py
+index 265ea4d4fd..24dcd44a90 100644
+--- a/python/sglang/kernels/ops/gemm/sm121_skinny_gemm.py
++++ b/python/sglang/kernels/ops/gemm/sm121_skinny_gemm.py
+@@ -96,6 +96,17 @@ SM121_GEMM_PLANS: Dict[Tuple[int, int], Dict[int, SkinnyGemmConfig]] = {
+         2: SkinnyGemmConfig(2, 256, 1, vector_width=2, static_k=2560),
+         8: SkinnyGemmConfig(8, 128, 1, vector_width=4, static_k=2560),
+         3: SkinnyGemmConfig(3, 64, 1, k_unroll=4, vector_width=4, static_k=2560),
++        # M=4 = NEXTN verify (4 draft tokens); also the replicated QSA indexer Q/K projection.
++        # GB10 isolated: cuBLAS 7.7 us -> 4.2 us (1.84x).
++        4: SkinnyGemmConfig(4, 64, 2, k_unroll=4, vector_width=4, static_k=2560),
++    },
++    # Shared-expert down, TP=2 (K = 640 / 2). GB10 isolated vs cuBLAS:
++    # M=1 6.9->2.2 us, M=2 3.7->2.8, M=3 3.9->2.9, M=4 3.9->3.4; M>=8 loses to cuBLAS.
++    (2560, 320): {
++        1: SkinnyGemmConfig(1, 32, 2, vector_width=2, static_k=320),
++        2: SkinnyGemmConfig(2, 32, 2, vector_width=2, static_k=320),
++        3: SkinnyGemmConfig(3, 32, 2, vector_width=2, static_k=320),
++        4: SkinnyGemmConfig(4, 32, 2, vector_width=2, static_k=320),
+     },
+     # Shared-expert fused gate/up, TP=1.
+     (1280, 2560): {
+-- 
+2.43.0
+
