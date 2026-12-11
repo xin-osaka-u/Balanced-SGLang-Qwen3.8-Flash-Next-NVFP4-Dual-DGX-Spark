@@ -31,9 +31,11 @@ and `GOV_ACTIVE_CLOCKS=300,2200`. Deploy in dry-run mode first (the env files sh
 | file | purpose |
 |---|---|
 | `gpu_governor.py` | the service, stdlib only, both roles |
+| `rust/` | Rust port of the same service (see [Rust port](#rust-port) below) |
 | `gpu-governor.service` | systemd unit (root, `/opt/gpu-governor`, `/etc/gpu-governor.env`) |
+| `gpu-governor.rust.conf` | systemd drop-in that runs the Rust binary instead of the Python script |
 | `gpu-governor.env.master/.worker` | per-node config; set the same `GOV_TOKEN` on both |
-| `install.sh` | `sudo ./install.sh master|worker [--start]` on each node; idempotent |
+| `install.sh` | `sudo ./install.sh master|worker [--start] [--rust BIN \| --python]` on each node; idempotent |
 | `step0_idle_cap_test.sh` | step 0: idle power/temp uncapped vs capped, one node, needs sudo |
 | `cap_bench.sh` | throughput/TTFT/temp under active caps on both nodes, uses `run_window.sh` |
 | `test_governor.py` | offline state-machine test (`python3 test_governor.py` -> `ALL OK`) |
@@ -41,7 +43,10 @@ and `GOV_ACTIVE_CLOCKS=300,2200`. Deploy in dry-run mode first (the env files sh
 | `dry/` | 2026-10-08 dry-run logs from both nodes |
 
 ## HTTP (bind to the 192.168.200.x link only)
-- `GET /status` JSON (mode, sample, peers, alarm); `GET /health` 200/503.
+- `GET /status` JSON (mode, sample, peers, alarm); `GET /health` 200/503. The Rust port adds `gpu`:
+  memory utilization, SM clock and its maximum, power limit (null on GB10) and the GPU processes
+  (pid, argv[0], MiB; refreshed every 10 s), so a dashboard can show the GPU without running `nvidia-smi`.
+  The master's `/status` carries each peer's `gpu` too.
 - `POST /wake` (master; header `X-Gov-Token`) releases clocks and resets the idle timer. A proxy can call
   it before forwarding a request to hide the ramp-up.
 - `POST /state` (worker; only from `GOV_MASTER`'s IP) is the heartbeat the master sends.
@@ -69,6 +74,75 @@ profiler for this benchmark: a profiler run left several GB of heap in the SGLan
 ## Known traffic pattern (2026-10-08 master log, 20 h)
 126 prefills; median gap 18 s inside bursts, p90 25 min; ~83 % of the day is idle gaps longer than 5 min,
 with an hourly request around :51. So the cap would be on ~16 h/day and released about once an hour.
+
+## Rust port
+`rust/` is a line-by-line port of `gpu_governor.py`: same `GOV_*` variables, HTTP API, master/worker
+protocol, CSV columns and fail-safes. A Rust master works with a Python worker and the reverse, so the
+nodes can be switched one at a time.
+
+**Why:** the Python version starts a `nvidia-smi` process every 2 s. Over 4.9 days that cost
+5,300 s of CPU per node, about 1.25% of a core, around the clock. The Rust port reads the same six fields
+through NVML (`libnvidia-ml.so.1`, opened at runtime), which takes about 20 µs instead of about 28 ms
+per sample. Clock changes (`-lgc`/`-rgc`) happen a few times an hour and still go through `nvidia-smi`,
+so the path that touches the hardware is unchanged.
+
+**Measured on spark1/spark2 (2026-12-11, dry run next to the Python service):**
+| | Python | Rust |
+|---|---|---|
+| CPU, steady state | 1.25% of a core | 0.02–0.03% of a core |
+| Memory (RSS) | 23 MB | 21 MB |
+| One sample | ~28 ms (`nvidia-smi` process) | ~20 µs (NVML) |
+
+The memory does not drop: the Rust process itself is 2.4 MB, and NVML initialisation on GB10 maps
+`libcuda` and about 13.5 MB of driver memory. With `GOV_SAMPLER=smi` the process stays at 2.4 MB, but
+then it pays the `nvidia-smi` CPU cost again. The gain is CPU, not memory.
+
+Through a real request (08:57:41) the dry-run instances switched active and back to idle in the same
+second as the Python service, on both nodes.
+
+NVML and `nvidia-smi` agreed on every field (clock, power to 0.01 W, temperature, utilization, pstate,
+event reasons) in side-by-side samples: `gpu-governor sample 5 1` prints both.
+
+**Differences from the Python version:**
+- Sampling through NVML. `GOV_SAMPLER=auto` (default) falls back to `nvidia-smi` if the library cannot be
+  loaded; `nvml` refuses to start without it; `smi` always uses `nvidia-smi`. `GOV_NVML_LIB` overrides
+  the library path.
+- `/status` adds `impl`, `version` and `sampler`.
+- Every rotated CSV file starts with the header (the Python version wrote it only into the first file).
+  Rotation also survives a log file that was removed by hand.
+- `GOV_DRY_RUN` is case-insensitive (`False` means off; in Python it meant on).
+- Clock changes from the poll loop and the HTTP thread are serialised. The idle cap is re-checked
+  once that lock is held, so a `/wake` that lands at the same moment is not overridden.
+- A sample that hangs in the driver gives up after 10 s, the same limit `nvidia-smi` had, so the
+  watchdog and the master's decisions keep running. One failing field reads as unknown, as in
+  `nvidia-smi`, instead of failing the whole sample.
+- HTTP: one thread per connection with 5 s socket timeouts and size limits, and the accept loop
+  keeps going after errors. A stalled client cannot hold up `/status` or the master's heartbeat.
+- Fixed in the port, still present in `gpu_governor.py`:
+  - A latched GPU re-ran `GOV_ALERT_CMD` every poll, because the alarm text carries live numbers.
+    Alarms are now compared without their numbers, so `GOV_ALARM_REPEAT_S` applies.
+  - During shutdown, a late heartbeat or `/wake` could cap the clocks again after the final release.
+    Only `ExecStopPost` undid it. Mode changes are now refused once shutdown starts.
+
+**Build** on any machine with Rust and `cargo-zigbuild` (the Sparks have no Rust toolchain):
+```bash
+cd rust
+cargo test                     # ports of test_governor.py and test_csv_rows.py, same numbers
+cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.35
+# -> target/aarch64-unknown-linux-gnu/release/gpu-governor (about 0.9 MB)
+```
+Use the glibc target, not musl: NVML is loaded with `dlopen`, which a static musl binary cannot do.
+
+**Switch a node** (worker first, then master; both roles interoperate across implementations):
+```bash
+sudo ./install.sh worker --rust ./gpu-governor && sudo systemctl restart gpu-governor
+curl -s http://192.168.200.2:9870/status   # "impl": "rust", "sampler": "nvml (driver ...)"
+```
+**Roll back:** `sudo ./install.sh worker --python && sudo systemctl restart gpu-governor`.
+
+To compare before switching, run the binary as your own user with `GOV_DRY_RUN=1`, another port
+(`GOV_LISTEN=...:9871`, `GOV_PEERS=...:9871`), a separate token and its own `GOV_LOG_CSV`, for example
+with `systemd-run --user --unit=gov-rs-dry --setenv=...`. It never touches clocks in dry run.
 
 ## Dry-run result (2026-10-08 21:39, no clocks touched)
 Master on spark1 with `GOV_IDLE_AFTER_S=20`, worker on spark2: idle after 20 s on both, `/wake` released

@@ -6,3 +6,4 @@ gsm8k_*/
 snapshot_*/
 __pycache__/
 *.log
+ops/gpu-governor/rust/target/
