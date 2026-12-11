@@ -1,0 +1,28 @@
+[package]
+name = "gpu-governor"
+version = "2.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Dynamic GPU clock governor for a two-node DGX Spark (GB10) SGLang cluster (Rust port of gpu_governor.py)"
+publish = false
+
+[lib]
+name = "gpu_governor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gpu-governor"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

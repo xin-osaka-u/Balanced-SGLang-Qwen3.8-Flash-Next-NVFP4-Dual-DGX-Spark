@@ -40,7 +40,7 @@ tools/bench/run_window.sh boot-$(date +%m%d)   # gates 1 + 2 after every restart
 
 ## Power: GPU clock governor (optional)
 
-[ops/gpu-governor](../ops/gpu-governor) is a small stdlib-only service. It has run on both of our nodes since 2026-10-09.
+[ops/gpu-governor](../ops/gpu-governor) is a small stdlib-only service. It has run on both of our nodes since 2026-10-09. A Rust port in the same folder reads the GPU through NVML instead of starting `nvidia-smi` every 2 s, which cost about 1.25% of a core per node.
 
 **What it does:**
 - After 300 s with no GPU activity, it caps clocks on both nodes (`nvidia-smi -lgc 210,1000`), and lifts the idle cap immediately on activity.
