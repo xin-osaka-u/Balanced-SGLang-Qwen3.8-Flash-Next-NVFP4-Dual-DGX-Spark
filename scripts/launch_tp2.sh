@@ -36,13 +36,16 @@ NCCL_NET_GDR_LEVEL=0 NCCL_LOCAL_REGISTER=0 NCCL_GRAPH_REGISTER=0 NCCL_GIN_ENABLE
 TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK=0 NCCL_IB_ROCE_VERSION_NUM=2 NCCL_IB_TC=106 NCCL_IB_SL=3 \
 NCCL_CROSS_NIC=1 NCCL_IB_DISABLE=0 TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=300 NCCL_DEBUG=WARN \
 SGLANG_QWEN4_PLE_REUSE=1 SGLANG_QWEN4_PLE_FILE_POPULATE=1 SGLANG_WEIGHT_LOADER_CLONE_MAX_MB=256 \
-MALLOC_ARENA_MAX=4 MALLOC_MMAP_THRESHOLD_=1048576 MALLOC_TRIM_THRESHOLD_=67108864"
+MALLOC_ARENA_MAX=4 MALLOC_MMAP_THRESHOLD_=1048576 MALLOC_TRIM_THRESHOLD_=67108864 \
+TORCHINDUCTOR_COMPILE_THREADS=1"
 # MAX_JOBS=4: the first start after a flashinfer upgrade JIT-compiles kernels while the model
 # already occupies ~90 GB of unified memory; 20 parallel nvcc jobs OOM-killed the scheduler.
 # SGLANG_QWEN4_PLE_REUSE=1: reuse the verified on-disk PLE table (patches 0006-0008, 0010-0011).
 # SGLANG_QWEN4_PLE_FILE_POPULATE=1: map the whole PLE table after load, no RSS trimming (patch 0010).
 # SGLANG_WEIGHT_LOADER_CLONE_MAX_MB=256: copy small tensors off the file mapping on the reader
 #   threads; GPU reads of mapped checkpoint pages fault one page at a time on GB10 (patch 0014).
+# TORCHINDUCTOR_COMPILE_THREADS=1: compile in-process. Otherwise each scheduler keeps an idle
+#   pool of about 20 inductor compile-worker processes for its whole lifetime.
 # MALLOC_*: glibc returns freed heap to the OS instead of keeping a high-water mark per arena.
 # Do not put single quotes in comments inside the ssh command below: it is wrapped in '...'.
 

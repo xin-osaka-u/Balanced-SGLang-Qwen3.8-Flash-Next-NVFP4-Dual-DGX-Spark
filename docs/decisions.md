@@ -206,7 +206,7 @@ Neither the model server nor the dashboards start at boot.
 
 We install only what DGX OS pushes officially. No off-channel kernels, drivers, CUDA or firmware. Each update is followed by the kernel warm-up described above and the full gate.
 
-On 2026-11-02 we installed the October firmware and OTA 26.09.3 on both nodes. We held back one item from that channel: kernel 7.0.0-1024, after about ten owners reported idle resets and reboot loops on it in NVIDIA's forum and NVIDIA said it was investigating. We stay on 7.0.0-1019 with the kernel meta-packages on `apt-mark hold` until a fixed kernel ships.
+On 2026-11-02 we installed the October firmware and OTA 26.09.3 on both nodes. We held back one item from that channel: kernel 7.0.0-1024, after about ten owners reported idle resets and reboot loops on it in NVIDIA's forum and NVIDIA said it was investigating. We stayed on 7.0.0-1019 with the kernel meta-packages on `apt-mark hold` until a fixed kernel shipped. On 2026-12-06 the channel pushed kernel 7.0.0-1027 with driver 580.196.07; we released the hold, installed both, and the gate passed.
 
 ### Engine version: frozen until the next model
 

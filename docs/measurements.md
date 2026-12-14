@@ -7,7 +7,7 @@ Every number here comes from our own two boxes, together with the conditions it 
 | Item | Value |
 |---|---|
 | Machines | 2× DGX Spark (GB10, sm_121, 128 GB unified memory each; `MemTotal` 129.17 GB with display memory on Auto), DGX OS 7 with OTA 26.09.3 and the October firmware since 2026-11-02 |
-| Kernel / driver | 7.0.0-1019-nvidia (1024 held back, see [decisions](decisions.md)), driver 580.178.04 |
+| Kernel / driver | 7.0.0-1027-nvidia, driver 580.196.07 since 2026-12-06. The numbers below were measured on 7.0.0-1019-nvidia with driver 580.178.04 (1024 was held back, see [decisions](decisions.md)); a re-check on 2026-12-11 was within the same range. |
 | Interconnect | ConnectX-7 direct link, RoCE v2 (two rails per port), NCCL 2.29.7 with 16 channels (default) |
 | Engine | SGLang `main@7be5e3473c` plus [patches](../patches) |
 | Python stack | torch 2.13.0+cu130, flashinfer 0.7.0.post1, nvidia-cutlass-dsl 4.8.0, quack-kernels 0.6.5 |
