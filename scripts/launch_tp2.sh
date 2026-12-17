@@ -11,7 +11,10 @@ source "$HERE/config.env"
 mkdir -p "$LOG_DIR"
 
 # Flags are identical on both ranks except --node-rank / --host / --port.
+# --reasoning-parser must be on rank 1 too: each rank builds its own grammar state. Without it, thinking
+# plus a grammar (e.g. tool_choice=required) lets the ranks pick different tokens, which hung both nodes.
 SGLANG_ARGS=(
+  --reasoning-parser qwen3 --tool-call-parser qwen3_coder
   --model-path "$MODEL_PATH" --served-model-name "$SERVED_NAME"
   --quantization modelopt_fp4
   --kv-cache-dtype bfloat16                    # lossless choice: no FP8 KV (docs/decisions.md)
@@ -66,7 +69,7 @@ echo "starting rank 0..."
   export NCCL_IB_HCA="$MASTER_IB_HCA" NCCL_SOCKET_IFNAME="$MASTER_IFNAME" \
          GLOO_SOCKET_IFNAME="$MASTER_IFNAME" TP_SOCKET_IFNAME="$MASTER_IFNAME"
   setsid nohup "$PYTHON_BIN" -m sglang.launch_server "${SGLANG_ARGS[@]}" \
-    --node-rank 0 --host 0.0.0.0 --port "$API_PORT" --reasoning-parser qwen3 \
+    --node-rank 0 --host 0.0.0.0 --port "$API_PORT" \
     > "$LOG_DIR/rank0.log" 2>&1 < /dev/null &
 )
 
